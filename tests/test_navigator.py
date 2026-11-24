@@ -53,3 +53,28 @@ def test_dwell_ignores_short_heading_jitter():
 def test_needs_two_waypoints():
     with pytest.raises(ValueError):
         Navigator([(0, 0)])
+
+
+def walk_with_user(route, heading, speed=1.4, turn_dps=60, dt=0.1, limit=60):
+    """안내대로 움직이는 사용자 모델: 좌/우회전 안내 동안 돌고, 안내 중엔 계속 걷는다."""
+    nav, (x, y), cmds, cmd = Navigator(route), route[0], [], None
+    for i in range(int(limit / dt)):
+        if (c := nav.update((x, y), heading, i * dt)) is not None:
+            cmd = c
+            cmds.append(c)
+        heading += {"LEFT": -turn_dps, "RIGHT": turn_dps, "UTURN": turn_dps}.get(cmd, 0) * dt
+        if cmd == "ARRIVED":
+            break
+        x += speed * dt * math.sin(math.radians(heading))
+        y += speed * dt * math.cos(math.radians(heading))
+    return cmds
+
+
+def test_early_turn_on_short_corridors_does_not_zigzag():
+    # 6m 짜리 짧은 복도가 계단처럼 이어진 경로. 회전 예고를 듣고 미리 돌아도 반대 안내가 나오면 안 됨
+    route = [(0, 0), (0, 6), (6, 6), (6, 12), (12, 12)]
+    assert walk_with_user(route, 0) == ["STRAIGHT", "RIGHT", "STRAIGHT", "LEFT", "STRAIGHT", "RIGHT", "STRAIGHT", "ARRIVED"]
+
+
+def test_user_facing_wrong_way_turns_once_then_arrives():
+    assert walk_with_user(ROUTE, 120) == ["LEFT", "STRAIGHT", "RIGHT", "STRAIGHT", "ARRIVED"]

@@ -48,7 +48,13 @@ class Navigator:
 
     def _decide(self, pos, heading):
         last = len(self.wp) - 1
-        while self.idx < last and math.dist(pos, self.wp[self.idx]) < self.reach:
+        while self.idx < last and (
+            math.dist(pos, self.wp[self.idx]) < self.reach
+            # 회전 안내를 듣고 모퉁이 조금 전에 미리 돌았으면 이미 다음 구간으로 들어선 걸로 봄.
+            # 이렇게 안 하면 모퉁이를 향하라고 반대쪽 회전 안내가 나가서 지그재그가 됨
+            or (math.dist(pos, self.wp[self.idx]) < self.turn_ahead
+                and abs(ang_diff(bearing(self.wp[self.idx], self.wp[self.idx + 1]), heading)) < 45)
+        ):
             self.idx += 1
         if self.idx == last and math.dist(pos, self.wp[last]) < self.reach:
             return "ARRIVED"
