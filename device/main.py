@@ -27,6 +27,7 @@ class State:
         self.connected = False
         self.rtt_ms = None
         self.dirty = asyncio.Event()  # 화면 즉시 갱신 요청
+        self.done_seq = None          # 화면에 반영되면 서버에 DONE 으로 알릴 명령 번호
 
 
 def build_hw(sim):
@@ -112,7 +113,10 @@ async def net_loop(st, outbox, on_command):
                     break
                 kind, args = P.decode(line)
                 if kind == "CMD" and args and args[0] in P.COMMANDS:
-                    on_command(args[0])
+                    seq = args[1] if len(args) > 1 else None
+                    on_command(args[0], seq)
+                    if seq:  # 진동/부저는 on_command 에서 이미 시작됨 -> 바로 수신 확인
+                        writer.write(P.encode("ACK", seq))
                 elif kind == "PING" and args:
                     writer.write(P.encode("PONG", *args))
                     if len(args) > 1 and args[1].isdigit():  # 서버가 직전 RTT 를 같이 알려줌 (첫 PING 은 빈 값)
@@ -128,7 +132,7 @@ async def net_loop(st, outbox, on_command):
             st.dirty.set()
 
 
-async def ui_loop(lcd, st):
+async def ui_loop(lcd, st, outbox):
     screen = Screen(config.LCD_W, config.LCD_H)
     while True:
         try:
@@ -136,8 +140,11 @@ async def ui_loop(lcd, st):
         except asyncio.TimeoutError:
             pass
         st.dirty.clear()
+        seq, st.done_seq = st.done_seq, None
         img = screen.render(st.cmd, st.heading, st.steps, st.connected, st.rtt_ms)
         await asyncio.to_thread(lcd.show, img)  # SPI 전송(~40ms)이 센서 루프를 막지 않도록
+        if seq:
+            enqueue(outbox, P.encode("DONE", seq))
 
 
 async def run(sim):
@@ -146,9 +153,10 @@ async def run(sim):
     feedback = Feedback(buzzer, motor)
     outbox = asyncio.Queue(maxsize=500)
 
-    def on_command(cmd):
+    def on_command(cmd, seq=None):
         log.info("명령 수신: %s", cmd)
         st.cmd = cmd
+        st.done_seq = seq
         st.dirty.set()
         feedback.play(cmd)
 
@@ -156,7 +164,7 @@ async def run(sim):
     log.info("자이로 영점 보정 중... 기기를 움직이지 마세요")
     await asyncio.to_thread(imu.calibrate_gyro)
     try:
-        await asyncio.gather(sensor_loop(imu, st, outbox), net_loop(st, outbox, on_command), ui_loop(lcd, st))
+        await asyncio.gather(sensor_loop(imu, st, outbox), net_loop(st, outbox, on_command), ui_loop(lcd, st, outbox))
     finally:
         for dev in (buzzer, motor, lcd, imu):
             dev.close()

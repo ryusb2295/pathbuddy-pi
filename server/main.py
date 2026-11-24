@@ -3,8 +3,10 @@
     python -m server.main
 """
 import asyncio
+import itertools
 import json
 import logging
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,43 +15,106 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from common import protocol as P
+from server.navigator import Navigator, to_local
 from server.pdr import PDR
 
 log = logging.getLogger("server")
 BASE = Path(__file__).resolve().parent.parent
 MAP_DIR = BASE / "data" / "indoor_maps"
 UPLOAD_DIR = BASE / "data" / "uploads"
+CMD_TIMEOUT = 2.0  # 명령 응답(화면 반영) 대기 한도(초)
 
 
 class Device:
-    def __init__(self, device_id, writer):
-        self.id, self.writer = device_id, writer
+    """디바이스 상태. 연결이 끊겨도 남겨둬서 재접속하면 경로 안내와 PDR 위치를 이어간다."""
+
+    _seq = itertools.count(1)
+
+    def __init__(self, device_id):
+        self.id = device_id
+        self.writer = None
         self.heading = None
         self.rtt_ms = None
         self.cmd = "WAIT"
         self.last_seen = time.time()
         self.pdr = PDR()
+        self.nav = None
+        self.nav_mode = None        # "pdr" 또는 "gps"
+        self.gps_origin = None
+        self.gps_pos = None
+        self.pending = {}           # seq -> {"sent", "ack", "done", "event"}
 
-    def send(self, kind, *args):
-        self.writer.write(P.encode(kind, *args))
+    @property
+    def connected(self):
+        return self.writer is not None
+
+    def send_command(self, cmd):
+        seq = next(self._seq)
+        self.pending[seq] = {"sent": time.perf_counter(), "ack": None, "done": None, "event": asyncio.Event()}
+        if len(self.pending) > 200:  # 응답 못 받은 오래된 기록 정리
+            del self.pending[min(self.pending)]
+        self.cmd = cmd
+        self.writer.write(P.encode("CMD", cmd, seq))
+        log.info("➡️  %s <- %s (#%d)", self.id, cmd, seq)
+        return seq
+
+    def mark(self, kind, seq):
+        if p := self.pending.get(seq):
+            p[kind] = time.perf_counter()
+            if kind == "done":
+                p["event"].set()
+
+    def position(self):
+        if self.nav_mode == "gps":
+            return self.gps_pos
+        return (self.pdr.x, self.pdr.y)
+
+    def navigate(self):
+        """위치나 방위가 바뀔 때마다 호출. 판단이 바뀌면 명령 전송."""
+        pos = self.position()
+        if not (self.nav and self.connected and pos and self.heading is not None):
+            return
+        if cmd := self.nav.update(pos, self.heading, time.monotonic()):
+            self.send_command(cmd)
+            if cmd == "ARRIVED":
+                log.info("🏁 %s 목적지 도착", self.id)
 
     def status(self):
-        return {"device_id": self.id, "heading": self.heading, "command": self.cmd, "rtt_ms": self.rtt_ms,
-                "last_seen": self.last_seen, "steps": self.pdr.steps,
-                "pdr": {"x": round(self.pdr.x, 2), "y": round(self.pdr.y, 2)}}
+        pos = self.position()
+        nav = None
+        if self.nav:
+            nav = {"mode": self.nav_mode, "target_index": self.nav.idx, "waypoints": len(self.nav.wp),
+                   "remaining_m": round(self.nav.remaining(pos), 1) if pos else None}
+        return {"device_id": self.id, "connected": self.connected, "heading": self.heading, "command": self.cmd,
+                "rtt_ms": self.rtt_ms, "last_seen": self.last_seen, "steps": self.pdr.steps,
+                "pdr": {"x": round(self.pdr.x, 2), "y": round(self.pdr.y, 2)}, "navigation": nav}
 
 
 devices: dict[str, Device] = {}
 
 
 # ---------------------------------------------------------------- TCP (라즈베리파이)
-async def _pinger(dev):
+async def _pinger(dev, writer):
     while True:
         await asyncio.sleep(5)
-        dev.send("PING", int(time.time() * 1000), dev.rtt_ms if dev.rtt_ms is not None else "")
+        writer.write(P.encode("PING", int(time.time() * 1000), dev.rtt_ms if dev.rtt_ms is not None else ""))
+
+
+def _handle_line(dev, kind, args):
+    if kind == "HEADING":
+        dev.heading = int(args[0])
+        dev.navigate()
+    elif kind == "STEP":
+        dev.heading = int(args[1])
+        dev.pdr.on_step(int(args[0]), dev.heading)
+        dev.navigate()
+    elif kind == "PONG":
+        dev.rtt_ms = int(time.time() * 1000) - int(args[0])
+    elif kind in ("ACK", "DONE"):
+        dev.mark(kind.lower(), int(args[0]))
 
 
 async def handle_device(reader, writer):
@@ -64,32 +129,28 @@ async def handle_device(reader, writer):
         writer.close()
         return
 
-    dev = Device(args[0], writer)
-    if old := devices.get(dev.id):
-        old.writer.close()  # 같은 ID 재접속이면 이전 연결 정리
-    devices[dev.id] = dev
+    dev = devices.setdefault(args[0], Device(args[0]))
+    if dev.writer:
+        dev.writer.close()  # 같은 ID 재접속이면 이전 연결 정리
+    dev.writer = writer
     log.info("✅ 라즈베리파이 연결: %s %s", dev.id, peer)
-    pinger = asyncio.create_task(_pinger(dev))
+    if dev.cmd != "WAIT":
+        dev.send_command(dev.cmd)  # 재접속하면 마지막 안내를 다시 보여줌
+    pinger = asyncio.create_task(_pinger(dev, writer))
     try:
         while line := await reader.readline():
             dev.last_seen = time.time()
             kind, args = P.decode(line)
             try:
-                if kind == "HEADING":
-                    dev.heading = int(args[0])
-                elif kind == "STEP":
-                    dev.heading = int(args[1])
-                    dev.pdr.on_step(int(args[0]), dev.heading)
-                elif kind == "PONG":
-                    dev.rtt_ms = int(time.time() * 1000) - int(args[0])
+                _handle_line(dev, kind, args)
             except (IndexError, ValueError):
                 log.warning("잘못된 메시지 %s: %r", dev.id, line)
     except OSError as e:
         log.warning("연결 오류 %s: %s", dev.id, e)
     finally:
         pinger.cancel()
-        if devices.get(dev.id) is dev:
-            del devices[dev.id]
+        if dev.writer is writer:
+            dev.writer = None
         writer.close()
         log.info("❌ 라즈베리파이 연결 종료: %s", dev.id)
 
@@ -111,14 +172,28 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
 
-def _device(device_id) -> Device:
-    if device_id not in devices:
+def _device(device_id, online=True) -> Device:
+    dev = devices.get(device_id)
+    if not dev or (online and not dev.connected):
         raise HTTPException(404, f"디바이스 {device_id} 미연결")
-    return devices[device_id]
+    return dev
 
 
 class Command(BaseModel):
     command: Literal[P.COMMANDS]
+    wait: bool = False  # True 면 디바이스 화면 반영까지 기다렸다가 지연시간을 돌려줌 (성능 측정용)
+
+
+class Route(BaseModel):
+    mode: Literal["pdr", "gps"]
+    # pdr: [[x, y], ...] 미터(시작점 기준, x=동 y=북) / gps: [[lat, lon], ...]
+    waypoints: list[tuple[float, float]] = Field(min_length=2)
+    scale: float = Field(1.0, gt=0)  # pdr 모드에서 도면 좌표 1칸이 몇 m 인지
+
+
+class Position(BaseModel):
+    lat: float
+    lon: float
 
 
 @app.get("/api/devices")
@@ -128,22 +203,64 @@ def list_devices():
 
 @app.get("/api/devices/{device_id}")
 def device_status(device_id: str):
-    return _device(device_id).status()
+    return _device(device_id, online=False).status()
 
 
 @app.post("/api/devices/{device_id}/command")
 async def send_command(device_id: str, body: Command):
     dev = _device(device_id)
-    dev.cmd = body.command
-    dev.send("CMD", body.command)
+    seq = dev.send_command(body.command)
     await dev.writer.drain()
-    log.info("➡️  %s <- %s", device_id, body.command)
-    return {"status": "success", "command": body.command}
+    if not body.wait:
+        return {"status": "success", "command": body.command, "seq": seq}
+    p = dev.pending[seq]
+    try:
+        await asyncio.wait_for(p["event"].wait(), CMD_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise HTTPException(504, f"{CMD_TIMEOUT}초 안에 디바이스 응답 없음")
+    ms = lambda t: round((t - p["sent"]) * 1000, 1) if t else None
+    return {"status": "success", "command": body.command, "seq": seq, "ack_ms": ms(p["ack"]), "display_ms": ms(p["done"])}
+
+
+@app.post("/api/devices/{device_id}/route")
+async def set_route(device_id: str, body: Route):
+    dev = _device(device_id, online=False)
+    if body.mode == "gps":
+        lat0, lon0 = body.waypoints[0]
+        dev.gps_origin = (lat0, lon0)
+        wps = [to_local(lat, lon, lat0, lon0) for lat, lon in body.waypoints]
+        dev.gps_pos = None
+    else:
+        wps = [(x * body.scale, y * body.scale) for x, y in body.waypoints]
+        dev.pdr.reset(*wps[0])  # 출발점에서 PDR 시작
+    dev.nav, dev.nav_mode = Navigator(wps), body.mode
+    log.info("🧭 %s 경로 설정 (%s, 웨이포인트 %d개)", device_id, body.mode, len(wps))
+    dev.navigate()
+    return {"status": "success", "navigation": dev.status()["navigation"]}
+
+
+@app.delete("/api/devices/{device_id}/route")
+async def clear_route(device_id: str):
+    dev = _device(device_id, online=False)
+    dev.nav = dev.nav_mode = None
+    if dev.connected:
+        dev.send_command("WAIT")
+    return {"status": "success"}
+
+
+@app.post("/api/devices/{device_id}/position")
+def update_position(device_id: str, body: Position):
+    dev = _device(device_id, online=False)
+    if dev.nav_mode != "gps":
+        raise HTTPException(409, "GPS 경로 안내 중이 아님")
+    dev.gps_pos = to_local(body.lat, body.lon, *dev.gps_origin)
+    dev.navigate()
+    return {"status": "success", "navigation": dev.status()["navigation"]}
 
 
 @app.post("/api/devices/{device_id}/pdr/reset")
 def reset_pdr(device_id: str):
-    _device(device_id).pdr.reset()
+    _device(device_id, online=False).pdr.reset()
     return {"status": "success"}
 
 
@@ -170,10 +287,18 @@ def load_indoor_map(map_id: str):
 async def save_location(request: Request):
     data = await request.json()
     log.info("[위치 수신] %s -> (%s, %s)", data.get("user_id"), data.get("latitude"), data.get("longitude"))
+    # 앱이 device_id 를 같이 보내면 그 디바이스의 GPS 길안내에 바로 반영
+    dev = devices.get(str(data.get("device_id")))
+    if dev and dev.nav_mode == "gps":
+        try:
+            dev.gps_pos = to_local(float(data["latitude"]), float(data["longitude"]), *dev.gps_origin)
+            dev.navigate()
+        except (KeyError, TypeError, ValueError):
+            log.warning("위치 형식 오류: %r", data)
     return {"status": "success"}
 
 
 if __name__ == "__main__":
     import uvicorn
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PB_HTTP_PORT", "8000")))

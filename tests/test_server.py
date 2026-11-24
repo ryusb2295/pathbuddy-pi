@@ -27,6 +27,7 @@ def test_pdr_handles_lost_messages_and_reboot():
 
 def test_http_api(tmp_path, monkeypatch):
     monkeypatch.setattr("server.main.MAP_DIR", tmp_path)
+    monkeypatch.setattr("common.protocol.TCP_PORT", 0)  # 실행 중인 서버와 포트 충돌 방지
     with TestClient(app) as c:
         assert c.post("/api/devices/nope/command", json={"command": "LEFT"}).status_code == 404
         assert c.post("/api/devices/nope/command", json={"command": "JUMP"}).status_code == 422
@@ -34,3 +35,5 @@ def test_http_api(tmp_path, monkeypatch):
         assert (tmp_path / "evil.json").exists()
         assert c.get("/api/indoor_map", params={"map_id": "evil"}).json()["data"]["a"] == 1
         assert c.get("/api/indoor_map", params={"map_id": "none"}).status_code == 404
+        assert c.post("/api/devices/nope/route", json={"mode": "pdr", "waypoints": [[0, 0]]}).status_code == 422
+        assert c.post("/api/devices/nope/position", json={"lat": 1, "lon": 2}).status_code == 404

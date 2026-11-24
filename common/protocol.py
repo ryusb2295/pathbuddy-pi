@@ -5,15 +5,19 @@ Pi -> Server
     HEADING:<0~359>              방위각(도), 변화가 있을 때 최대 5Hz / 최소 1Hz
     STEP:<누적걸음수>:<방위각>     걸음 감지 시
     PONG:<ts_ms>                 PING 응답 (지연시간 측정)
+    ACK:<seq>                    명령 수신 즉시 (진동/부저 시작 시점)
+    DONE:<seq>                   명령이 LCD 화면에 반영된 직후
 
 Server -> Pi
-    CMD:<COMMAND>                COMMANDS 중 하나
+    CMD:<COMMAND>:<seq>          COMMANDS 중 하나, seq 는 응답 추적용 번호
     PING:<ts_ms>                 5초마다 (연결 생존 확인 겸 RTT 측정)
 """
 
+import os
+
 COMMANDS = ("WAIT", "STRAIGHT", "LEFT", "RIGHT", "UTURN", "OFF_ROUTE", "ON_ROUTE", "ARRIVED")
 
-TCP_PORT = 9000
+TCP_PORT = int(os.getenv("PB_TCP_PORT", "9000"))
 
 
 def encode(kind: str, *args) -> bytes:
