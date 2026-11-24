@@ -28,6 +28,7 @@ class State:
         self.rtt_ms = None
         self.dirty = asyncio.Event()  # 화면 즉시 갱신 요청
         self.done_seq = None          # 화면에 반영되면 서버에 DONE 으로 알릴 명령 번호
+        self.remaining = None         # 목적지까지 남은 거리(m), 길안내 중일 때만
 
 
 def build_hw(sim):
@@ -117,6 +118,9 @@ async def net_loop(st, outbox, on_command):
                     on_command(args[0], seq)
                     if seq:  # 진동/부저는 on_command 에서 이미 시작됨 -> 바로 수신 확인
                         writer.write(P.encode("ACK", seq))
+                elif kind == "DIST" and args and args[0].isdigit():
+                    st.remaining = int(args[0])
+                    st.dirty.set()
                 elif kind == "PING" and args:
                     writer.write(P.encode("PONG", *args))
                     if len(args) > 1 and args[1].isdigit():  # 서버가 직전 RTT 를 같이 알려줌 (첫 PING 은 빈 값)
@@ -141,8 +145,12 @@ async def ui_loop(lcd, st, outbox):
             pass
         st.dirty.clear()
         seq, st.done_seq = st.done_seq, None
-        img = screen.render(st.cmd, st.heading, st.steps, st.connected, st.rtt_ms)
-        await asyncio.to_thread(lcd.show, img)  # SPI 전송(~40ms)이 센서 루프를 막지 않도록
+        try:
+            args = (st.cmd, st.heading, st.steps, st.connected, st.rtt_ms, st.remaining)
+            # 그리기와 SPI 전송은 스레드에서. 이벤트 루프(센서 50Hz)를 막지 않도록
+            await asyncio.to_thread(lambda: lcd.show(screen.render(*args)))
+        except Exception:  # 화면 오류로 기기 전체가 죽으면 진동, 부저 안내까지 끊기므로 로그만 남기고 계속
+            log.exception("LCD 갱신 실패")
         if seq:
             enqueue(outbox, P.encode("DONE", seq))
 
@@ -157,6 +165,10 @@ async def run(sim):
         log.info("명령 수신: %s", cmd)
         st.cmd = cmd
         st.done_seq = seq
+        if cmd in ("WAIT", "ARRIVED"):
+            st.remaining = None
+        if sim:
+            imu.on_command(cmd)  # 시뮬레이션 사용자가 안내대로 돌고 걷게 함
         st.dirty.set()
         feedback.play(cmd)
 

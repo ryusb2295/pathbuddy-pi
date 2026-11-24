@@ -11,6 +11,7 @@ Pi -> Server
 Server -> Pi
     CMD:<COMMAND>:<seq>          COMMANDS 중 하나, seq 는 응답 추적용 번호
     PING:<ts_ms>                 5초마다 (연결 생존 확인 겸 RTT 측정)
+    DIST:<m>                     길안내 중 목적지까지 남은 거리, 1m 이상 바뀔 때
 """
 
 import os

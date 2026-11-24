@@ -46,6 +46,7 @@ class Device:
         self.gps_origin = None
         self.gps_pos = None
         self.pending = {}           # seq -> {"sent", "ack", "done", "event"}
+        self.sent_dist = None       # 마지막으로 기기에 보낸 남은 거리(m)
 
     @property
     def connected(self):
@@ -81,6 +82,11 @@ class Device:
             self.send_command(cmd)
             if cmd == "ARRIVED":
                 log.info("🏁 %s 목적지 도착", self.id)
+        # LCD 에 남은 거리 표시. 1m 이상 바뀔 때만 보냄
+        dist = round(self.nav.remaining(pos))
+        if self.nav.cmd != "ARRIVED" and (self.sent_dist is None or abs(dist - self.sent_dist) >= 1):
+            self.writer.write(P.encode("DIST", dist))
+            self.sent_dist = dist
 
     def status(self):
         pos = self.position()
@@ -132,7 +138,7 @@ async def handle_device(reader, writer):
     dev = devices.setdefault(args[0], Device(args[0]))
     if dev.writer:
         dev.writer.close()  # 같은 ID 재접속이면 이전 연결 정리
-    dev.writer = writer
+    dev.writer, dev.sent_dist = writer, None
     log.info("✅ 라즈베리파이 연결: %s %s", dev.id, peer)
     if dev.cmd != "WAIT":
         dev.send_command(dev.cmd)  # 재접속하면 마지막 안내를 다시 보여줌
@@ -233,7 +239,7 @@ async def set_route(device_id: str, body: Route):
     else:
         wps = [(x * body.scale, y * body.scale) for x, y in body.waypoints]
         dev.pdr.reset(*wps[0])  # 출발점에서 PDR 시작
-    dev.nav, dev.nav_mode = Navigator(wps), body.mode
+    dev.nav, dev.nav_mode, dev.sent_dist = Navigator(wps), body.mode, None
     log.info("🧭 %s 경로 설정 (%s, 웨이포인트 %d개)", device_id, body.mode, len(wps))
     dev.navigate()
     return {"status": "success", "navigation": dev.status()["navigation"]}
@@ -258,10 +264,20 @@ def update_position(device_id: str, body: Position):
     return {"status": "success", "navigation": dev.status()["navigation"]}
 
 
+class PdrPosition(BaseModel):
+    x: float = 0.0
+    y: float = 0.0
+
+
 @app.post("/api/devices/{device_id}/pdr/reset")
-def reset_pdr(device_id: str):
-    _device(device_id, online=False).pdr.reset()
-    return {"status": "success"}
+def reset_pdr(device_id: str, body: PdrPosition | None = None):
+    """PDR 위치 초기화. 앱이 OCR 로 호실을 인식하면 그 호실 좌표(경로 출발점 기준 m)를 보내서 누적 오차를 보정함"""
+    dev = _device(device_id, online=False)
+    body = body or PdrPosition()
+    dev.pdr.reset(body.x, body.y)
+    log.info("📍 %s PDR 위치 보정 -> (%.1f, %.1f)", device_id, body.x, body.y)
+    dev.navigate()
+    return {"status": "success", "pdr": {"x": body.x, "y": body.y}}
 
 
 # ---- 기존 앱(saessakzz) 호환 엔드포인트 ----
