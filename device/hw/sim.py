@@ -1,25 +1,44 @@
 """시뮬레이션 하드웨어. `python -m device.main --sim` 으로 라즈베리파이 없이 PC에서 전체 흐름을 돌려본다."""
 import math
+import os
 import time
 from pathlib import Path
 
+from device import config
+
 
 class SimIMU:
-    """제자리에서 천천히 회전하며 0.5초마다 한 걸음 걷는 사용자를 흉내낸다."""
+    """안내를 듣고 움직이는 사용자를 흉내낸다.
+    안내가 오면 0.5초에 한 걸음씩 걷고, 좌회전/우회전/뒤돌기 안내가 나오는 동안은 초당 60도씩 돈다.
+    처음 바라보는 방향은 PB_SIM_HEADING(도, 기본 0=북쪽)으로 정한다."""
 
-    YAW_DPS = 10.0
+    TURN_DPS = 60.0
+    STEP_SEC = 0.5
 
     def __init__(self):
-        self.t0 = time.monotonic()
+        self.heading = float(os.getenv("PB_SIM_HEADING", "0"))
+        self.rate = 0.0
+        self.walking = False
+        self.walk_t = 0.0
+        self.last = time.monotonic()
+
+    def on_command(self, cmd):
+        self.rate = {"LEFT": -self.TURN_DPS, "RIGHT": self.TURN_DPS, "UTURN": self.TURN_DPS}.get(cmd, 0.0)
+        self.walking = cmd not in ("WAIT", "ARRIVED")
 
     def read(self):
-        t = time.monotonic() - self.t0
-        yaw = math.radians(t * self.YAW_DPS)  # 시계방향(북->동) 회전
-        step_phase = (t % 0.5) / 0.5
-        az = 1.0 + (0.35 if step_phase < 0.1 else 0.0)
+        now = time.monotonic()
+        dt, self.last = now - self.last, now
+        self.heading += self.rate * dt
+        if self.walking:
+            self.walk_t += dt
+        stepping = self.walking and (self.walk_t % self.STEP_SEC) / self.STEP_SEC < 0.1
+        az = 1.35 if stepping else 1.0
+        # 기기가 자기편각을 더해서 진북 방위로 바꾸므로, 센서에는 자북 기준 각도로 넣어 줌
+        yaw = math.radians(self.heading - config.DECLINATION)
         # 북쪽 수평성분 25uT, 아래쪽 성분 40uT 인 지구자기장을 센서 좌표(x=전방, y=왼쪽, z=위)로
         mag = (25 * math.cos(yaw), 25 * math.sin(yaw), -40.0)
-        return (0.0, 0.0, az), (0.0, 0.0, -self.YAW_DPS), mag
+        return (0.0, 0.0, az), (0.0, 0.0, -self.rate), mag  # z 위쪽 기준이라 시계방향 회전은 gz 음수
 
     def calibrate_gyro(self, seconds=0):
         pass
@@ -29,13 +48,18 @@ class SimIMU:
 
 
 class SimLCD:
-    def __init__(self, width, height, path="out/lcd.png"):
+    def __init__(self, width, height):
         self.width, self.height = width, height
-        self.path = Path(path)
+        self.path = Path(os.getenv("PB_SIM_LCD", "out/lcd.png"))
         self.path.parent.mkdir(exist_ok=True)
 
     def show(self, img):
-        img.save(self.path)
+        tmp = self.path.with_suffix(".tmp.png")
+        img.save(tmp)
+        try:
+            os.replace(tmp, self.path)  # 다른 프로그램이 읽는 중에 반쯤 쓴 파일을 보지 않도록
+        except PermissionError:
+            pass  # 윈도우에서 다른 프로그램이 파일을 열고 있으면 교체가 막힘 -> 이번 프레임만 건너뜀
 
     def close(self):
         pass
