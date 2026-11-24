@@ -1,0 +1,18 @@
+# sudo cp deploy/pathbuddy.service /etc/systemd/system/
+# sudo systemctl daemon-reload && sudo systemctl enable --now pathbuddy
+[Unit]
+Description=PathBuddy wearable device
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/pathbuddy-pi
+Environment=PB_SERVER=192.168.0.10
+Environment=PB_DEVICE_ID=pi-01
+ExecStart=/usr/bin/python3 -m device.main
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+[project]
+name = "pathbuddy-pi"
+version = "1.0.0"
+description = "실내외 길안내 웨어러블 디바이스와 메인 서버"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

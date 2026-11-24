@@ -1,0 +1,7 @@
+# 라즈베리파이: apt 로 설치 권장 (README 참고). venv 를 쓸 경우 --system-site-packages 로 만들 것.
+smbus2
+spidev
+gpiozero
+lgpio
+pillow
+numpy

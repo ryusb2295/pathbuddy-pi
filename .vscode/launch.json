@@ -1,0 +1,10 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    { "name": "Server", "type": "debugpy", "request": "launch", "module": "server.main", "cwd": "${workspaceFolder}" },
+    { "name": "Device (sim)", "type": "debugpy", "request": "launch", "module": "device.main", "args": ["--sim"], "cwd": "${workspaceFolder}" }
+  ],
+  "compounds": [
+    { "name": "Server + Device (sim)", "configurations": ["Server", "Device (sim)"] }
+  ]
+}

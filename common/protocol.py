@@ -1,0 +1,27 @@
+"""라즈베리파이 <-> 메인 서버 TCP 프로토콜 (줄 단위 텍스트, UTF-8, '\n' 종료).
+
+Pi -> Server
+    HELLO:<device_id>            접속 직후 1회
+    HEADING:<0~359>              방위각(도), 변화가 있을 때 최대 5Hz / 최소 1Hz
+    STEP:<누적걸음수>:<방위각>     걸음 감지 시
+    PONG:<ts_ms>                 PING 응답 (지연시간 측정)
+
+Server -> Pi
+    CMD:<COMMAND>                COMMANDS 중 하나
+    PING:<ts_ms>                 5초마다 (연결 생존 확인 겸 RTT 측정)
+"""
+
+COMMANDS = ("WAIT", "STRAIGHT", "LEFT", "RIGHT", "UTURN", "OFF_ROUTE", "ON_ROUTE", "ARRIVED")
+
+TCP_PORT = 9000
+
+
+def encode(kind: str, *args) -> bytes:
+    return (":".join([kind, *map(str, args)]) + "\n").encode()
+
+
+def decode(line: str | bytes) -> tuple[str, list[str]]:
+    if isinstance(line, bytes):
+        line = line.decode("utf-8", errors="ignore")
+    kind, *args = line.strip().split(":")
+    return kind.upper(), args
