@@ -4,7 +4,8 @@ import math
 import pytest
 
 from common import protocol as P
-from device.feedback import Feedback, target_to_command
+from device.feedback import Feedback
+from device.nav import WatchNav, angle_to_command
 from device.sensing import HeadingFilter, StepDetector, ang_diff, tilt_heading
 from device.ui import Screen
 
@@ -57,8 +58,9 @@ def test_step_detector_counts_peaks_and_ignores_noise():
 
 
 def test_protocol_roundtrip():
-    assert P.decode(P.encode("STEP", 12, 270)) == ("STEP", ["12", "270"])
-    assert P.decode(b"cmd:LEFT\r\n") == ("CMD", ["LEFT"])
+    assert P.decode(P.encode("PONG", 12)) == ("PONG", ["12"])
+    assert P.split_fields(b"PDR_DATA|AX:0.01|YAW:87.5|STEP:3\r\n") == ("PDR_DATA", {"AX": "0.01", "YAW": "87.5", "STEP": "3"})
+    assert P.split_fields("LEFT|SEQ:7") == ("LEFT", {"SEQ": "7"})
 
 
 class FakePWM:  # gpiozero.PWMOutputDevice 의 value/frequency 만 흉내
@@ -78,18 +80,48 @@ def test_feedback_off_route_repeats_until_next_command():
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("cmd", P.COMMANDS)
-def test_screen_renders_every_command(cmd):
-    img = Screen().render(cmd, 123.4, 5, True, 42)
-    assert img.size == (240, 320)
+@pytest.mark.parametrize("view", ["WAIT", "ARROW", "OFF_ROUTE", "ON_ROUTE", "ARRIVED"])
+def test_screen_renders_every_view(view):
+    assert Screen().render(view, 123.4, 5, True, 42, 23, 30).size == (240, 320)
 
 
-@pytest.mark.parametrize("angle, cmd", [(0, "STRAIGHT"), (30, "STRAIGHT"), (-31, "RIGHT"), (90, "LEFT"),
-                                        (149, "LEFT"), (150, "UTURN"), (-180, "UTURN")])
-def test_target_angle_to_direction(angle, cmd):
-    assert target_to_command(angle) == cmd  # + 는 왼쪽 (원래 앱의 TARGET 각도 규칙)
+@pytest.mark.parametrize("angle", [0, 45, -90, 170, -179])
+def test_screen_renders_arrow_angles(angle):
+    assert Screen().render("ARROW", 87, 5, True, 20, 23, angle).size == (240, 320)
 
 
-@pytest.mark.parametrize("angle", [0, 45, -90, 170])
-def test_screen_renders_target_arrow(angle):
-    assert Screen().render("TARGET", 87, 5, True, 20, 23, angle).size == (240, 320)
+@pytest.mark.parametrize("angle, cmd", [(0, "STRAIGHT"), (30, "STRAIGHT"), (-31, "LEFT"), (90, "RIGHT"),
+                                        (149, "RIGHT"), (150, "UTURN"), (-180, "UTURN")])
+def test_angle_to_direction(angle, cmd):
+    assert angle_to_command(angle) == cmd  # + 가 오른쪽
+
+
+def test_route_arrow_follows_wrist_heading():
+    """ROUTE 는 경로 절대 방위. 손목(MPU) 방향이 바뀌면 화살표가 바로 따라 돌아야 함."""
+    nav = WatchNav()
+    nav.apply("ROUTE:90", heading=0)
+    assert nav.view() == "ARROW" and nav.angle(0) == 90      # 북쪽 보는 중 -> 오른쪽 90
+    assert nav.angle(90) == 0                                  # 동쪽으로 돌면 -> 직진
+    assert nav.angle(180) == -90                               # 남쪽 보면 -> 왼쪽 90
+
+
+def test_rel_is_corrected_by_turning_and_target_sign_is_flipped():
+    nav = WatchNav()
+    nav.apply("REL:90", heading=10)        # 받은 순간 오른쪽 90
+    assert nav.angle(10) == 90 and nav.angle(100) == 0   # 오른쪽으로 90 돌면 직진
+    nav.apply("TARGET:30", heading=0)      # 5월 앱 형식: + 가 왼쪽
+    assert nav.angle(0) == -30
+
+
+def test_fixed_commands_alert_and_arrival():
+    nav = WatchNav()
+    assert nav.apply("LEFT", 0) is None and nav.angle(123) == -90   # 고정 방향은 몸을 돌려도 그대로
+    assert nav.apply("OFF_ROUTE", 0) == "OFF_ROUTE" and nav.view() == "OFF_ROUTE"
+    assert nav.apply("ROUTE:0", 0) is None and nav.view() == "OFF_ROUTE"   # 경고 중엔 경고 화면 유지
+    assert nav.apply("NORMAL", 0) == "ON_ROUTE" and nav.view() == "ARROW"
+    assert nav.apply("NORMAL", 0) is None                                  # 이미 정상이면 아무 일 없음
+    nav.apply("DIST:23.6", 0)
+    assert nav.remaining == 24
+    assert nav.apply("ARRIVED", 0) == "ARRIVED" and nav.view() == "ARRIVED" and nav.remaining is None
+    assert nav.apply("NAV_STOP", 0) == "WAIT" and nav.angle(0) is None
+    assert nav.apply("ROUTE:abc", 0) is None  # 형식이 틀리면 무시

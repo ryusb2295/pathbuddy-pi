@@ -5,23 +5,23 @@ from pathlib import Path
 
 DEVICE_ID = os.getenv("PB_DEVICE_ID", "pi-01")
 SERVER_HOST = os.getenv("PB_SERVER", "127.0.0.1")
-SERVER_PORT = int(os.getenv("PB_SERVER_PORT", "9000"))
+SERVER_PORT = int(os.getenv("PB_SERVER_PORT", "9999"))  # 원래 졸작 서버 포트
 
-# ---- 핀 배치 (BCM 번호) ------------------------------------------------
+# ---- 핀 배치 (BCM 번호). 원래 졸작 배선(final_test.py, Seengreat 예제 main.py)과 같음 --------
 # MPU-9250 : I2C1  SDA=GPIO2(물리3), SCL=GPIO3(물리5), VCC=3.3V(물리1)
 I2C_BUS = 1
 MPU_ADDR = 0x68             # AD0=GND. AD0=3.3V 이면 0x69
 
 # ST7789V 2" 240x320 : SPI0  DIN=GPIO10(19), CLK=GPIO11(23), CS=CE0 GPIO8(24)
 LCD_SPI_PORT, LCD_SPI_CS = 0, 0
-PIN_LCD_DC = 25             # 물리 22
-PIN_LCD_RST = 27            # 물리 13
-PIN_LCD_BL = 24             # 물리 18
+PIN_LCD_DC = 25             # 물리 22 (wiringPi 6번)
+PIN_LCD_RST = 22            # 물리 15 (Seengreat 예제의 wiringPi 3번)
+PIN_LCD_BL = 24             # 물리 18 (wiringPi 5번)
 LCD_W, LCD_H = 240, 320
-LCD_SPI_HZ = 40_000_000     # 화면이 깨지면 24MHz 로 낮출 것
+LCD_SPI_HZ = 16_000_000     # 화면이 깨지면 4MHz(제조사 예제 값)로 낮출 것
 
-PIN_BUZZER = 18             # 물리 12, 수동부저(+) -> GPIO, (-) -> GND
-PIN_MOTOR = 23              # 물리 16, NPN 트랜지스터/모터 드라이버 모듈 IN 핀 (모터를 GPIO에 직결 금지)
+PIN_BUZZER = 27             # 물리 13, 수동부저(+) -> GPIO, (-) -> GND
+PIN_MOTOR = 17              # 물리 11, 트랜지스터나 진동모터 모듈 IN 핀 (모터를 GPIO에 직결 금지)
 
 # ---- 센서 처리 ----------------------------------------------------------
 IMU_HZ = 50

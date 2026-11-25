@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 
-COMMANDS = ["STRAIGHT", "LEFT", "RIGHT", "UTURN", "OFF_ROUTE", "ON_ROUTE"]
+COMMANDS = ["STRAIGHT", "LEFT", "RIGHT", "BACK", "OFF_ROUTE", "NORMAL"]  # 최종 앱이 보내는 명령
 
 
 def post(url, body):
@@ -50,7 +50,7 @@ def main():
         time.sleep(args.interval)
     print()
     try:
-        post(url, {"command": "WAIT"})
+        post(url, {"command": "NAV_STOP"})
     except urllib.error.URLError:
         pass
 

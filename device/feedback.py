@@ -7,19 +7,10 @@ PATTERNS = {
     "LEFT":      ([(0, 1.0, 0.15), (0, 0, 0.12), (0, 1.0, 0.15)], False),       # 짧게 2번
     "RIGHT":     ([(0, 1.0, 0.5)], False),                                      # 길게 1번
     "UTURN":     ([(660, 1.0, 0.12), (0, 0, 0.1)] * 3, False),
-    "OFF_ROUTE": ([(880, 1.0, 0.3), (0, 0, 0.3)], True),                        # 복귀할 때까지 반복
+    "OFF_ROUTE": ([(2000, 1.0, 0.5), (0, 0, 0.3)], True),                       # 복귀할 때까지 반복 (원래 졸작: 0.5초 켜고 0.3초 끔, 2kHz)
     "ON_ROUTE":  ([(1320, 0, 0.08), (1760, 0, 0.12)], False),
     "ARRIVED":   ([(523, 0.6, 0.15), (659, 0.6, 0.15), (784, 0.6, 0.3)], False),  # 도-미-솔
 }
-
-
-def target_to_command(angle):
-    """앱이 보낸 목표 방향 각도(+ 왼쪽) -> 직진/좌/우/뒤돌기. 앱이 30도 넘게 꺾일 때 회전으로 보는 기준과 맞춤."""
-    if abs(angle) <= 30:
-        return "STRAIGHT"
-    if abs(angle) >= 150:
-        return "UTURN"
-    return "LEFT" if angle > 0 else "RIGHT"
 
 
 class Feedback:

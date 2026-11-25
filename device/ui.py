@@ -7,7 +7,7 @@ import sys
 
 from PIL import Image, ImageDraw, ImageFont
 
-from device.feedback import target_to_command
+from device.nav import angle_to_command
 
 FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",  # sudo apt install fonts-nanum
@@ -112,21 +112,22 @@ class Screen:
 
     @staticmethod
     def _target_style(angle):
-        kind = target_to_command(angle)
-        label = {"STRAIGHT": "직진", "LEFT": f"왼쪽 {angle}°", "RIGHT": f"오른쪽 {-angle}°", "UTURN": "뒤로 돌기"}[kind]
+        kind = angle_to_command(angle)
+        label = {"STRAIGHT": "직진", "LEFT": f"왼쪽 {-angle:.0f}°", "RIGHT": f"오른쪽 {angle:.0f}°", "UTURN": "뒤로 돌기"}[kind]
         return label, STYLES[kind][1], "target"
 
     def _target_arrow(self, d, angle, cx, cy, c):
-        """목표 쪽으로 돌린 화살표. angle 이 + 면 반시계(왼쪽)로 돌림."""
+        """목표 쪽으로 돌린 화살표. angle 이 + 면 시계방향(오른쪽)으로 돌림."""
         t = math.radians(angle)
-        rot = lambda x, y: (cx + x * math.cos(t) + y * math.sin(t), cy - x * math.sin(t) + y * math.cos(t))
+        rot = lambda x, y: (cx + x * math.cos(t) - y * math.sin(t), cy + x * math.sin(t) + y * math.cos(t))
         self._stroke(d, [rot(0, 42), rot(0, -18)], c, 14)
         self._poly(d, [rot(0, -50), rot(-30, -14), rot(30, -14)], c)
 
     def render(self, cmd, heading, steps, connected, rtt_ms=None, remaining=None, target=None):
+        """cmd: WAIT | ARROW | OFF_ROUTE | ON_ROUTE | ARRIVED. target: ARROW 일 때 화살표 각도(+ 오른쪽)."""
         img = Image.new("RGB", (self.w * SS, self.h * SS), BG)
         d = ImageDraw.Draw(img)
-        if cmd == "TARGET" and target is not None:
+        if cmd == "ARROW" and target is not None:
             label, color, icon = self._target_style(target)
         else:
             label, color, icon = STYLES.get(cmd, (cmd, TEXT, "wait"))

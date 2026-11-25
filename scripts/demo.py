@@ -1,7 +1,7 @@
-"""길안내 데모: 서버와 시뮬레이션 기기를 띄우고 경로를 따라 걷게 한 뒤 LCD 화면과 이동 경로를 GIF 로 저장한다.
+"""실내 길안내 데모: 서버와 시뮬레이션 워치를 띄우고 경로를 따라 걷게 한 뒤 LCD 화면과 이동 경로를 GIF 로 저장한다.
 
-이 스크립트가 앱 역할을 한다. 앱(map_screen.dart)과 같은 규칙으로 다음 경로점 방향을 TARGET 각도로 보내고,
-3도 이상 바뀔 때만 다시 보낸다. 폰 GPS 대신 서버의 PDR 위치를, 폰 나침반 대신 기기 방위각을 쓴다.
+이 스크립트가 앱 역할을 한다. 앱의 실내 워치 안내와 같은 규칙으로 서버 PDR 위치를 읽고,
+다음 노드의 절대 방위를 ROUTE 로 보낸다. 화살표 회전은 시뮬레이션 워치가 자기 방위각으로 한다.
 
     python scripts/demo.py                    # docs/demo.gif 생성
     python scripts/demo.py --heading 120      # 처음에 엉뚱한 방향을 보고 시작
@@ -23,7 +23,8 @@ from PIL import Image
 from figures import compose
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from device.feedback import target_to_command  # noqa: E402
+from device.nav import angle_to_command  # noqa: E402
+from common.protocol import wrap180  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 HTTP, TCP = 8200, 9200
@@ -34,41 +35,44 @@ ROUTE = [[0, 0], [0, 8], [10, 8], [10, 16], [18, 16]]
 
 
 class AppNavigator:
-    """앱의 길안내 루프(startNavigation 타이머)를 파이썬으로 옮긴 것."""
+    """앱의 실내 워치 안내 루프를 파이썬으로 옮긴 것 (indoor_map_screen.dart 의 _watchTick 과 같은 규칙).
+    위치는 서버 PDR, 방향은 다음 노드의 절대 방위(ROUTE)로 보내고 화살표 회전은 워치가 자기 MPU로 한다."""
 
-    def __init__(self, route, spacing=2.0, arrive_m=2.0):
-        self.pts = [route[0]]  # TMAP 경로처럼 촘촘한 점으로 나눔
-        for a, b in zip(route, route[1:]):
-            n = max(1, round(math.dist(a, b) / spacing))
-            self.pts += [[a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n] for i in range(1, n + 1)]
-        self.idx, self.last_target, self.last_dist, self.off = 0, None, None, False
-        self.arrive_m = arrive_m  # 앱은 GPS 오차 때문에 10m, 실내 데모는 2m
+    def __init__(self, route, arrive_m=2.0, off_m=5.0, back_m=3.0):
+        self.route = route
+        self.seg, self.off = 1, False                  # 지금 향하는 노드 번호, 이탈 경고 중인지
+        self.arrive_m, self.off_m, self.back_m = arrive_m, off_m, back_m
+        self.last_bearing = self.last_dist = None
 
-    def update(self, pos, heading):
-        """이번에 앱이 서버로 보낼 명령 목록."""
-        out = []
-        near = range(self.idx, min(self.idx + 20, len(self.pts)))  # 앱처럼 앞쪽 20개 점에서 가장 가까운 점
-        self.idx = min(near, key=lambda i: math.dist(pos, self.pts[i]))
-        min_d = math.dist(pos, self.pts[self.idx])
-        remaining = min_d + sum(math.dist(a, b) for a, b in zip(self.pts[self.idx:], self.pts[self.idx + 1:]))
-        if remaining < self.arrive_m:
-            return ["도착"]
-        if not self.off and min_d > 25:
+    def update(self, pos):
+        out, r = [], self.route
+        while self.seg < len(r) - 1 and math.dist(pos, r[self.seg]) < 2.5:  # 노드 근처면 다음 노드로
+            self.seg += 1
+        remaining = math.dist(pos, r[self.seg]) + sum(math.dist(a, b) for a, b in zip(r[self.seg:], r[self.seg + 1:]))
+        if self.seg == len(r) - 1 and math.dist(pos, r[-1]) < self.arrive_m:
+            return ["ARRIVED"]
+        off_d = seg_dist(pos, r[self.seg - 1], r[self.seg])
+        if not self.off and off_d > self.off_m:
             self.off = True
-            out.append("이탈")
-        elif self.off and min_d < 15:
+            out.append("OFF_ROUTE")
+        elif self.off and off_d < self.back_m:
             self.off = False
-            out.append("복귀")
-        if round(remaining) != self.last_dist and (self.last_dist is None or abs(round(remaining) - self.last_dist) >= 2):
+            out.append("NORMAL")
+        if self.last_dist is None or abs(round(remaining) - self.last_dist) >= 1:
             self.last_dist = round(remaining)
             out.append(f"DIST:{self.last_dist}")
-        tgt = self.pts[min(self.idx + 1, len(self.pts) - 1)]
-        bearing = math.degrees(math.atan2(tgt[0] - pos[0], tgt[1] - pos[1]))
-        angle = -round((bearing - heading + 540) % 360 - 180)  # 원래 앱처럼 부호를 뒤집어 + 가 왼쪽
-        if self.last_target is None or abs(angle - self.last_target) >= 3:
-            self.last_target = angle
-            out.append(f"TARGET:{angle}")
+        tgt = r[self.seg]
+        bearing = round(math.degrees(math.atan2(tgt[0] - pos[0], tgt[1] - pos[1])) % 360)
+        if self.last_bearing is None or abs((bearing - self.last_bearing + 180) % 360 - 180) >= 3:
+            self.last_bearing = bearing
+            out.append(f"ROUTE:{bearing}")
         return out
+
+
+def seg_dist(p, a, b):
+    ax, ay = b[0] - a[0], b[1] - a[1]
+    t = max(0.0, min(1.0, ((p[0] - a[0]) * ax + (p[1] - a[1]) * ay) / (ax * ax + ay * ay or 1)))
+    return math.dist(p, (a[0] + t * ax, a[1] + t * ay))
 
 
 def call(path, body=None):
@@ -103,14 +107,20 @@ def main():
         else:
             raise SystemExit("서버나 기기가 20초 안에 준비되지 않았습니다. out/demo_*.log 를 확인하세요.")
         app, t0, last_cmd = AppNavigator(ROUTE), time.monotonic(), None
+        call("/api/pdr/reset", {"x": ROUTE[0][0], "y": ROUTE[0][1]})  # 출발 노드에서 PDR 시작
         while time.monotonic() - t0 < 60:
-            st = call("/api/devices/pi-01")
+            st = call("/api/pdr")
             pos = (st["pdr"]["x"], st["pdr"]["y"])
             trail.append(pos)
-            for cmd in app.update(pos, st["heading"] or 0):
+            for cmd in app.update(pos):
                 call("/api/navi/direction", {"command": cmd})
-            st = call("/api/devices/pi-01")
-            shown = target_to_command(st["target"]) if st["command"] == "TARGET" else st["command"]
+            st = call("/api/pdr")
+            if st["alert"]:
+                shown = "OFF_ROUTE"
+            elif st["command"] and st["command"].startswith("ROUTE:") and st["heading"] is not None:
+                shown = angle_to_command(wrap180(float(st["command"][6:]) - st["heading"]))
+            else:
+                shown = st["command"]
             if shown != last_cmd:
                 last_cmd = shown
                 timeline.append(f"{time.monotonic() - t0:5.1f}s  {last_cmd:9s} 위치 ({pos[0]:5.1f}, {pos[1]:5.1f})m")
@@ -122,7 +132,7 @@ def main():
             if lcd:  # 그리기는 느려서 끝난 뒤에 함. 여기선 그 순간 데이터만 모음
                 snaps.append((time.monotonic() - t0, lcd, list(trail), pos, st["heading"], last_cmd,
                               st["remaining_m"] or 0, st["steps"]))
-            if last_cmd == "ARRIVED":
+            if st["command"] == "ARRIVED":
                 break
             time.sleep(0.2)
     finally:
@@ -135,7 +145,7 @@ def main():
     print("\n".join(timeline))
     if not snaps:
         return
-    frames = [compose(lcd, ROUTE, tr, pos, h, f"앱 안내: {LABEL.get(cmd, cmd)}",
+    frames = [compose(lcd, ROUTE, tr, pos, h, f"워치 화살표: {LABEL.get(cmd, cmd)}",
                       f"{t:4.1f}초  |  남은 거리 {dist:.0f} m  |  {steps}걸음")
               for t, lcd, tr, pos, h, cmd, dist, steps in snaps]
     # 실제 걸린 시간대로 재생되게 프레임마다 길이를 다르게 줌. 마지막 도착 화면은 2.5초 유지

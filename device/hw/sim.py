@@ -22,14 +22,13 @@ class SimIMU:
         self.walk_t = 0.0
         self.last = time.monotonic()
 
-    def on_command(self, cmd):
-        self.rate = {"LEFT": -self.TURN_DPS, "RIGHT": self.TURN_DPS, "UTURN": self.TURN_DPS}.get(cmd, 0.0)
-        self.walking = cmd not in ("WAIT", "ARRIVED")
-
-    def on_target(self, angle):
-        """화살표가 왼쪽(+)을 가리키면 왼쪽으로, 오른쪽(-)이면 오른쪽으로 돌면서 걷는다."""
-        self.rate = -self.TURN_DPS if angle > 12 else self.TURN_DPS if angle < -12 else 0.0
-        self.walking = True
+    def steer(self, angle, navigating):
+        """화살표가 오른쪽(+)을 가리키면 오른쪽으로, 왼쪽(-)이면 왼쪽으로 돌면서 걷는다."""
+        self.walking = navigating
+        if angle is None or not navigating:
+            self.rate = 0.0
+        else:
+            self.rate = self.TURN_DPS if angle > 12 else -self.TURN_DPS if angle < -12 else 0.0
 
     def read(self):
         now = time.monotonic()
