@@ -4,7 +4,7 @@ import math
 import pytest
 
 from common import protocol as P
-from device.feedback import Feedback
+from device.feedback import Feedback, target_to_command
 from device.sensing import HeadingFilter, StepDetector, ang_diff, tilt_heading
 from device.ui import Screen
 
@@ -82,3 +82,14 @@ def test_feedback_off_route_repeats_until_next_command():
 def test_screen_renders_every_command(cmd):
     img = Screen().render(cmd, 123.4, 5, True, 42)
     assert img.size == (240, 320)
+
+
+@pytest.mark.parametrize("angle, cmd", [(0, "STRAIGHT"), (30, "STRAIGHT"), (-31, "RIGHT"), (90, "LEFT"),
+                                        (149, "LEFT"), (150, "UTURN"), (-180, "UTURN")])
+def test_target_angle_to_direction(angle, cmd):
+    assert target_to_command(angle) == cmd  # + 는 왼쪽 (원래 앱의 TARGET 각도 규칙)
+
+
+@pytest.mark.parametrize("angle", [0, 45, -90, 170])
+def test_screen_renders_target_arrow(angle):
+    assert Screen().render("TARGET", 87, 5, True, 20, 23, angle).size == (240, 320)

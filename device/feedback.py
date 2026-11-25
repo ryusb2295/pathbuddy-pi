@@ -13,6 +13,15 @@ PATTERNS = {
 }
 
 
+def target_to_command(angle):
+    """앱이 보낸 목표 방향 각도(+ 왼쪽) -> 직진/좌/우/뒤돌기. 앱이 30도 넘게 꺾일 때 회전으로 보는 기준과 맞춤."""
+    if abs(angle) <= 30:
+        return "STRAIGHT"
+    if abs(angle) >= 150:
+        return "UTURN"
+    return "LEFT" if angle > 0 else "RIGHT"
+
+
 class Feedback:
     def __init__(self, buzzer, motor):
         self.buzzer, self.motor = buzzer, motor

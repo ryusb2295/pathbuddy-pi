@@ -12,7 +12,7 @@ import time
 
 from common import protocol as P
 from device import config
-from device.feedback import Feedback
+from device.feedback import Feedback, target_to_command
 from device.sensing import HeadingFilter, StepDetector, ang_diff, tilt_heading
 from device.ui import Screen
 
@@ -29,6 +29,8 @@ class State:
         self.dirty = asyncio.Event()  # 화면 즉시 갱신 요청
         self.done_seq = None          # 화면에 반영되면 서버에 DONE 으로 알릴 명령 번호
         self.remaining = None         # 목적지까지 남은 거리(m), 길안내 중일 때만
+        self.target = None            # 앱이 보낸 목표 방향 각도 (+ 왼쪽, - 오른쪽)
+        self.target_cmd = None        # 그 각도의 분류 (직진/좌/우/뒤돌기). 바뀔 때만 진동
 
 
 def build_hw(sim):
@@ -86,7 +88,7 @@ async def _sender(writer, outbox):
         await writer.drain()
 
 
-async def net_loop(st, outbox, on_command):
+async def net_loop(st, outbox, on_command, on_target):
     backoff = 1
     while True:
         try:
@@ -118,6 +120,8 @@ async def net_loop(st, outbox, on_command):
                     on_command(args[0], seq)
                     if seq:  # 진동/부저는 on_command 에서 이미 시작됨 -> 바로 수신 확인
                         writer.write(P.encode("ACK", seq))
+                elif kind == "TARGET" and args and args[0].lstrip("-").isdigit():
+                    on_target(int(args[0]))
                 elif kind == "DIST" and args and args[0].isdigit():
                     st.remaining = int(args[0])
                     st.dirty.set()
@@ -146,7 +150,7 @@ async def ui_loop(lcd, st, outbox):
         st.dirty.clear()
         seq, st.done_seq = st.done_seq, None
         try:
-            args = (st.cmd, st.heading, st.steps, st.connected, st.rtt_ms, st.remaining)
+            args = (st.cmd, st.heading, st.steps, st.connected, st.rtt_ms, st.remaining, st.target)
             # 그리기와 SPI 전송은 스레드에서. 이벤트 루프(센서 50Hz)를 막지 않도록
             await asyncio.to_thread(lambda: lcd.show(screen.render(*args)))
         except Exception:  # 화면 오류로 기기 전체가 죽으면 진동, 부저 안내까지 끊기므로 로그만 남기고 계속
@@ -166,17 +170,33 @@ async def run(sim):
         st.cmd = cmd
         st.done_seq = seq
         if cmd in ("WAIT", "ARRIVED"):
-            st.remaining = None
+            st.remaining = st.target = st.target_cmd = None
+        if cmd == "ON_ROUTE":
+            st.target_cmd = None  # 복귀 후 첫 방향 안내는 다시 진동으로 알림
         if sim:
             imu.on_command(cmd)  # 시뮬레이션 사용자가 안내대로 돌고 걷게 함
         st.dirty.set()
         feedback.play(cmd)
 
+    def on_target(angle):
+        st.target = angle
+        if st.cmd == "OFF_ROUTE":
+            return  # 이탈 경고는 앱이 복귀를 보낼 때까지 유지
+        st.cmd = "TARGET"
+        if sim:
+            imu.on_target(angle)
+        cmd = target_to_command(angle)
+        if cmd != st.target_cmd:  # 화살표는 매번 돌리지만 진동은 방향 분류가 바뀔 때만
+            log.info("방향 안내: %s (%+d도)", cmd, angle)
+            st.target_cmd = cmd
+            feedback.play(cmd)
+        st.dirty.set()
+
     lcd.show(Screen(config.LCD_W, config.LCD_H).render("WAIT", 0, 0, False))
     log.info("자이로 영점 보정 중... 기기를 움직이지 마세요")
     await asyncio.to_thread(imu.calibrate_gyro)
     try:
-        await asyncio.gather(sensor_loop(imu, st, outbox), net_loop(st, outbox, on_command), ui_loop(lcd, st, outbox))
+        await asyncio.gather(sensor_loop(imu, st, outbox), net_loop(st, outbox, on_command, on_target), ui_loop(lcd, st, outbox))
     finally:
         for dev in (buzzer, motor, lcd, imu):
             dev.close()

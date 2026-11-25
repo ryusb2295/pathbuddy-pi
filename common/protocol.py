@@ -9,9 +9,10 @@ Pi -> Server
     DONE:<seq>                   명령이 LCD 화면에 반영된 직후
 
 Server -> Pi
+    TARGET:<-180~180>            앱이 정한 목표 방향(도). + 왼쪽, - 오른쪽. 앱이 3도 이상 바뀔 때 보냄
     CMD:<COMMAND>:<seq>          COMMANDS 중 하나, seq 는 응답 추적용 번호
     PING:<ts_ms>                 5초마다 (연결 생존 확인 겸 RTT 측정)
-    DIST:<m>                     길안내 중 목적지까지 남은 거리, 1m 이상 바뀔 때
+    DIST:<m>                     목적지까지 남은 거리(앱이 계산)
 """
 
 import os

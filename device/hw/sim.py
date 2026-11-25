@@ -8,8 +8,8 @@ from device import config
 
 
 class SimIMU:
-    """안내를 듣고 움직이는 사용자를 흉내낸다.
-    안내가 오면 0.5초에 한 걸음씩 걷고, 좌회전/우회전/뒤돌기 안내가 나오는 동안은 초당 60도씩 돈다.
+    """안내를 보고 움직이는 사용자를 흉내낸다.
+    안내가 오면 0.5초에 한 걸음씩 걷고, 화살표가 옆을 가리키는 동안은 그쪽으로 초당 60도씩 돈다.
     처음 바라보는 방향은 PB_SIM_HEADING(도, 기본 0=북쪽)으로 정한다."""
 
     TURN_DPS = 60.0
@@ -25,6 +25,11 @@ class SimIMU:
     def on_command(self, cmd):
         self.rate = {"LEFT": -self.TURN_DPS, "RIGHT": self.TURN_DPS, "UTURN": self.TURN_DPS}.get(cmd, 0.0)
         self.walking = cmd not in ("WAIT", "ARRIVED")
+
+    def on_target(self, angle):
+        """화살표가 왼쪽(+)을 가리키면 왼쪽으로, 오른쪽(-)이면 오른쪽으로 돌면서 걷는다."""
+        self.rate = -self.TURN_DPS if angle > 12 else self.TURN_DPS if angle < -12 else 0.0
+        self.walking = True
 
     def read(self):
         now = time.monotonic()

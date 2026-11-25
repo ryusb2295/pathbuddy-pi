@@ -1,5 +1,8 @@
 """메인 서버: Flutter 앱(HTTP) <-> 서버 <-> 라즈베리파이(TCP 9000).
 
+방향은 앱이 정한다(폰 GPS, 나침반, TMAP 경로). 서버는 앱이 보낸 안내를 라즈베리파이로 중계하고,
+라즈베리파이가 보내는 방위각과 걸음 수로 이동 거리를 추정(PDR)해서 상태로 보여 준다.
+
     python -m server.main
 """
 import asyncio
@@ -15,10 +18,9 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from common import protocol as P
-from server.navigator import Navigator, to_local
 from server.pdr import PDR
 
 log = logging.getLogger("server")
@@ -29,7 +31,7 @@ CMD_TIMEOUT = 2.0  # 명령 응답(화면 반영) 대기 한도(초)
 
 
 class Device:
-    """디바이스 상태. 연결이 끊겨도 남겨둬서 재접속하면 경로 안내와 PDR 위치를 이어간다."""
+    """디바이스 상태. 연결이 끊겨도 남겨둬서 재접속하면 마지막 안내와 PDR 위치를 이어간다."""
 
     _seq = itertools.count(1)
 
@@ -41,12 +43,9 @@ class Device:
         self.cmd = "WAIT"
         self.last_seen = time.time()
         self.pdr = PDR()
-        self.nav = None
-        self.nav_mode = None        # "pdr" 또는 "gps"
-        self.gps_origin = None
-        self.gps_pos = None
+        self.target = None          # 앱이 보낸 목표 방향 각도 (+ 왼쪽, - 오른쪽)
+        self.remaining = None       # 앱이 보낸 남은 거리(m)
         self.pending = {}           # seq -> {"sent", "ack", "done", "event"}
-        self.sent_dist = None       # 마지막으로 기기에 보낸 남은 거리(m)
 
     @property
     def connected(self):
@@ -68,35 +67,19 @@ class Device:
             if kind == "done":
                 p["event"].set()
 
-    def position(self):
-        if self.nav_mode == "gps":
-            return self.gps_pos
-        return (self.pdr.x, self.pdr.y)
+    def send_target(self, angle):
+        self.cmd, self.target = "TARGET", angle
+        self.writer.write(P.encode("TARGET", angle))
 
-    def navigate(self):
-        """위치나 방위가 바뀔 때마다 호출. 판단이 바뀌면 명령 전송."""
-        pos = self.position()
-        if not (self.nav and self.connected and pos and self.heading is not None):
-            return
-        if cmd := self.nav.update(pos, self.heading, time.monotonic()):
-            self.send_command(cmd)
-            if cmd == "ARRIVED":
-                log.info("🏁 %s 목적지 도착", self.id)
-        # LCD 에 남은 거리 표시. 1m 이상 바뀔 때만 보냄
-        dist = round(self.nav.remaining(pos))
-        if self.nav.cmd != "ARRIVED" and (self.sent_dist is None or abs(dist - self.sent_dist) >= 1):
-            self.writer.write(P.encode("DIST", dist))
-            self.sent_dist = dist
+    def send_dist(self, meters):
+        self.remaining = meters
+        self.writer.write(P.encode("DIST", meters))
 
     def status(self):
-        pos = self.position()
-        nav = None
-        if self.nav:
-            nav = {"mode": self.nav_mode, "target_index": self.nav.idx, "waypoints": len(self.nav.wp),
-                   "remaining_m": round(self.nav.remaining(pos), 1) if pos else None}
         return {"device_id": self.id, "connected": self.connected, "heading": self.heading, "command": self.cmd,
-                "rtt_ms": self.rtt_ms, "last_seen": self.last_seen, "steps": self.pdr.steps,
-                "pdr": {"x": round(self.pdr.x, 2), "y": round(self.pdr.y, 2)}, "navigation": nav}
+                "target": self.target, "remaining_m": self.remaining, "rtt_ms": self.rtt_ms,
+                "last_seen": self.last_seen, "steps": self.pdr.steps,
+                "pdr": {"x": round(self.pdr.x, 2), "y": round(self.pdr.y, 2)}}
 
 
 devices: dict[str, Device] = {}
@@ -112,11 +95,9 @@ async def _pinger(dev, writer):
 def _handle_line(dev, kind, args):
     if kind == "HEADING":
         dev.heading = int(args[0])
-        dev.navigate()
     elif kind == "STEP":
         dev.heading = int(args[1])
         dev.pdr.on_step(int(args[0]), dev.heading)
-        dev.navigate()
     elif kind == "PONG":
         dev.rtt_ms = int(time.time() * 1000) - int(args[0])
     elif kind in ("ACK", "DONE"):
@@ -138,10 +119,15 @@ async def handle_device(reader, writer):
     dev = devices.setdefault(args[0], Device(args[0]))
     if dev.writer:
         dev.writer.close()  # 같은 ID 재접속이면 이전 연결 정리
-    dev.writer, dev.sent_dist = writer, None
+    dev.writer = writer
     log.info("✅ 라즈베리파이 연결: %s %s", dev.id, peer)
-    if dev.cmd != "WAIT":
-        dev.send_command(dev.cmd)  # 재접속하면 마지막 안내를 다시 보여줌
+    # 재접속하면 마지막 안내를 다시 보여줌
+    if dev.cmd == "TARGET":
+        dev.send_target(dev.target)
+    elif dev.cmd != "WAIT":
+        dev.send_command(dev.cmd)
+    if dev.remaining is not None:
+        dev.send_dist(dev.remaining)
     pinger = asyncio.create_task(_pinger(dev, writer))
     try:
         while line := await reader.readline():
@@ -190,16 +176,31 @@ class Command(BaseModel):
     wait: bool = False  # True 면 디바이스 화면 반영까지 기다렸다가 지연시간을 돌려줌 (성능 측정용)
 
 
-class Route(BaseModel):
-    mode: Literal["pdr", "gps"]
-    # pdr: [[x, y], ...] 미터(시작점 기준, x=동 y=북) / gps: [[lat, lon], ...]
-    waypoints: list[tuple[float, float]] = Field(min_length=2)
-    scale: float = Field(1.0, gt=0)  # pdr 모드에서 도면 좌표 1칸이 몇 m 인지
+class AppDirection(BaseModel):
+    command: str  # "TARGET:-45", "도착", "이탈", "복귀", "DIST:23"
 
 
-class Position(BaseModel):
-    lat: float
-    lon: float
+# 앱이 보내는 한글 명령 -> 기기 명령
+APP_COMMANDS = {"도착": "ARRIVED", "이탈": "OFF_ROUTE", "복귀": "ON_ROUTE", "대기": "WAIT"}
+
+
+def parse_app_command(text):
+    """앱 명령 문자열 -> (종류, 값). 형식이 틀리면 ValueError."""
+    text = text.strip()
+    if text in APP_COMMANDS:
+        return "CMD", APP_COMMANDS[text]
+    kind, _, value = text.partition(":")
+    if kind == "TARGET":
+        angle = int(value)
+        if not -180 <= angle <= 180:
+            raise ValueError("TARGET 각도는 -180~180")
+        return "TARGET", angle
+    if kind == "DIST":
+        meters = int(value)
+        if meters < 0:
+            raise ValueError("DIST 는 0 이상")
+        return "DIST", meters
+    raise ValueError(f"모르는 명령: {text}")
 
 
 @app.get("/api/devices")
@@ -228,40 +229,29 @@ async def send_command(device_id: str, body: Command):
     return {"status": "success", "command": body.command, "seq": seq, "ack_ms": ms(p["ack"]), "display_ms": ms(p["done"])}
 
 
-@app.post("/api/devices/{device_id}/route")
-async def set_route(device_id: str, body: Route):
-    dev = _device(device_id, online=False)
-    if body.mode == "gps":
-        lat0, lon0 = body.waypoints[0]
-        dev.gps_origin = (lat0, lon0)
-        wps = [to_local(lat, lon, lat0, lon0) for lat, lon in body.waypoints]
-        dev.gps_pos = None
-    else:
-        wps = [(x * body.scale, y * body.scale) for x, y in body.waypoints]
-        dev.pdr.reset(*wps[0])  # 출발점에서 PDR 시작
-    dev.nav, dev.nav_mode, dev.sent_dist = Navigator(wps), body.mode, None
-    log.info("🧭 %s 경로 설정 (%s, 웨이포인트 %d개)", device_id, body.mode, len(wps))
-    dev.navigate()
-    return {"status": "success", "navigation": dev.status()["navigation"]}
-
-
-@app.delete("/api/devices/{device_id}/route")
-async def clear_route(device_id: str):
-    dev = _device(device_id, online=False)
-    dev.nav = dev.nav_mode = None
-    if dev.connected:
-        dev.send_command("WAIT")
-    return {"status": "success"}
-
-
-@app.post("/api/devices/{device_id}/position")
-def update_position(device_id: str, body: Position):
-    dev = _device(device_id, online=False)
-    if dev.nav_mode != "gps":
-        raise HTTPException(409, "GPS 경로 안내 중이 아님")
-    dev.gps_pos = to_local(body.lat, body.lon, *dev.gps_origin)
-    dev.navigate()
-    return {"status": "success", "navigation": dev.status()["navigation"]}
+@app.post("/api/navi/direction")
+async def navi_direction(body: AppDirection):
+    """앱의 길안내 명령을 연결된 라즈베리파이로 중계 (원래 앱의 sendDirectionToServer 가 호출)."""
+    try:
+        kind, value = parse_app_command(body.command)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    online = [d for d in devices.values() if d.connected]
+    if not online:
+        raise HTTPException(404, "연결된 워치가 없습니다")
+    for dev in online:
+        if kind == "TARGET":
+            dev.send_target(value)
+        elif kind == "DIST":
+            dev.send_dist(value)
+        else:
+            dev.send_command(value)
+            if value in ("ARRIVED", "WAIT"):
+                dev.target = dev.remaining = None
+        await dev.writer.drain()
+    if kind != "DIST":
+        log.info("➡️  앱 안내 %s -> 워치 %d대", body.command, len(online))
+    return {"status": "success", "delivered": len(online)}
 
 
 class PdrPosition(BaseModel):
@@ -271,12 +261,11 @@ class PdrPosition(BaseModel):
 
 @app.post("/api/devices/{device_id}/pdr/reset")
 def reset_pdr(device_id: str, body: PdrPosition | None = None):
-    """PDR 위치 초기화. 앱이 OCR 로 호실을 인식하면 그 호실 좌표(경로 출발점 기준 m)를 보내서 누적 오차를 보정함"""
+    """PDR 위치 초기화 (기본은 원점, 좌표를 주면 그 위치로)."""
     dev = _device(device_id, online=False)
     body = body or PdrPosition()
     dev.pdr.reset(body.x, body.y)
-    log.info("📍 %s PDR 위치 보정 -> (%.1f, %.1f)", device_id, body.x, body.y)
-    dev.navigate()
+    log.info("📍 %s PDR 위치 초기화 -> (%.1f, %.1f)", device_id, body.x, body.y)
     return {"status": "success", "pdr": {"x": body.x, "y": body.y}}
 
 
@@ -303,14 +292,6 @@ def load_indoor_map(map_id: str):
 async def save_location(request: Request):
     data = await request.json()
     log.info("[위치 수신] %s -> (%s, %s)", data.get("user_id"), data.get("latitude"), data.get("longitude"))
-    # 앱이 device_id 를 같이 보내면 그 디바이스의 GPS 길안내에 바로 반영
-    dev = devices.get(str(data.get("device_id")))
-    if dev and dev.nav_mode == "gps":
-        try:
-            dev.gps_pos = to_local(float(data["latitude"]), float(data["longitude"]), *dev.gps_origin)
-            dev.navigate()
-        except (KeyError, TypeError, ValueError):
-            log.warning("위치 형식 오류: %r", data)
     return {"status": "success"}
 
 
